@@ -51,6 +51,7 @@ interface PredSample {
 
 interface GhostBullet extends BulletState {
   spawnedAt: number;
+  hitWall?: boolean;
 }
 
 function randomRoomCode() {
@@ -162,7 +163,9 @@ export default function App() {
   const ghostBulletsRef = useRef<GhostBullet[]>([]);
   const ghostLasersRef = useRef<LaserBeam[]>([]);
   const bulletOffsetsRef = useRef(new Map<number, { dx: number; dy: number }>());
-  const seenServerBulletsRef = useRef<Set<number>>(new Set());
+  const seenServerBulletsRef = useRef(new Set<number>());
+  const hiddenServerBulletsRef = useRef(new Set<number>());
+  const recentGhostLasersRef = useRef<{ x: number; y: number; at: number }[]>([]);
   const predWeaponRef = useRef({
     ammo: MAX_AMMO,
     weaponCharges: 0,
@@ -263,7 +266,15 @@ export default function App() {
     ghostLasersRef.current = [];
     bulletOffsetsRef.current.clear();
     seenServerBulletsRef.current.clear();
-    predWeaponRef.current = { ammo: MAX_AMMO, weaponCharges: 0, fireCd: 0, lastShotAt: 0, nextGhostId: -1 };
+    hiddenServerBulletsRef.current.clear();
+    recentGhostLasersRef.current = [];
+    predWeaponRef.current = {
+      ammo: MAX_AMMO,
+      weaponCharges: 0,
+      fireCd: 0,
+      lastShotAt: 0,
+      nextGhostId: -1,
+    };
     fxRef.current.reset();
 
     const socket = new PartySocket({
@@ -304,6 +315,8 @@ export default function App() {
         ghostLasersRef.current = [];
         bulletOffsetsRef.current.clear();
         seenServerBulletsRef.current.clear();
+        hiddenServerBulletsRef.current.clear();
+        recentGhostLasersRef.current = [];
         fxRef.current.reset();
       } else if (data.type === "state") {
         const snap = data as GameSnapshot;
@@ -351,9 +364,8 @@ export default function App() {
           if (!seenServerBulletsRef.current.has(b.id)) {
             seenServerBulletsRef.current.add(b.id);
             if (b.ownerId === myIdRef.current && ghostBulletsRef.current.length > 0) {
-              // Pair with closest matching ghost bullet
               let bestIdx = -1;
-              let bestDist = 140;
+              let bestDist = 240;
               for (let i = 0; i < ghostBulletsRef.current.length; i++) {
                 const g = ghostBulletsRef.current[i];
                 if (g.kind !== b.kind) continue;
@@ -365,16 +377,21 @@ export default function App() {
               }
               if (bestIdx !== -1) {
                 const g = ghostBulletsRef.current.splice(bestIdx, 1)[0];
-                bulletOffsetsRef.current.set(b.id, { dx: g.x - b.x, dy: g.y - b.y });
+                if (g.hitWall) {
+                  // Ghost already hit a wall point-blank; suppress delayed server copy
+                  hiddenServerBulletsRef.current.add(b.id);
+                } else {
+                  bulletOffsetsRef.current.set(b.id, { dx: g.x - b.x, dy: g.y - b.y });
+                }
               }
             }
           }
         }
-        // Prune expired server bullet IDs
         for (const id of seenServerBulletsRef.current) {
           if (!currentIds.has(id)) {
             seenServerBulletsRef.current.delete(id);
             bulletOffsetsRef.current.delete(id);
+            hiddenServerBulletsRef.current.delete(id);
           }
         }
 
@@ -392,7 +409,6 @@ export default function App() {
           if (pred.initialized) {
             const rawDist = Math.hypot(myTank.x - pred.x, myTank.y - pred.y);
             if (rawDist > 120) {
-              // Teleport/respawn snap
               pred.x = myTank.x;
               pred.y = myTank.y;
               pred.angle = myTank.angle;
@@ -664,6 +680,7 @@ export default function App() {
                 color: latestMe.color,
                 ttl: 0.25,
               });
+              recentGhostLasersRef.current.push({ x: sx, y: sy, at: now });
               fx.processEvents([{ kind: "laser", x: pred.x, y: pred.y, angle: pred.angle, color: latestMe.color }]);
             }
           } else if (!latestMe.weapon && pw.ammo > 0) {
@@ -684,6 +701,7 @@ export default function App() {
           ghostBulletsRef.current.splice(i, 1);
           continue;
         }
+        if (g.hitWall) continue;
         const nx = g.x + g.vx * dt;
         const ny = g.y + g.vy * dt;
         const hitX = pointHitsAnyWall(nx, g.y, g.radius, wallsRef.current);
@@ -694,8 +712,7 @@ export default function App() {
             if (hitX) g.vx = -g.vx;
             if (hitY) g.vy = -g.vy;
           } else {
-            ghostBulletsRef.current.splice(i, 1);
-            continue;
+            g.hitWall = true;
           }
         } else {
           g.x = nx;
@@ -776,11 +793,18 @@ export default function App() {
           drawTurret(ctx, { ...tu, angle }, now);
         }
 
-        // Draw both server lasers and 0ms predicted local lasers
+        // Deduplicate our own predicted laser against the delayed server copy
+        recentGhostLasersRef.current = recentGhostLasersRef.current.filter((gl) => now - gl.at < 450);
+        const visibleServerLasers = snap1.lasers.filter((l) => {
+          if (!latestMe || l.color !== latestMe.color) return true;
+          return !recentGhostLasersRef.current.some(
+            (gl) => Math.hypot(gl.x - l.x1, gl.y - l.y1) < 75
+          );
+        });
         const allLasers =
           ghostLasersRef.current.length > 0
-            ? [...snap1.lasers, ...ghostLasersRef.current]
-            : snap1.lasers;
+            ? [...visibleServerLasers, ...ghostLasersRef.current]
+            : visibleServerLasers;
 
         for (const l of allLasers) {
           ctx.save();
@@ -809,9 +833,10 @@ export default function App() {
           ctx.restore();
         }
 
-        // Server bullets (with smooth ghost-handoff offset)
+        // 1. Remote & turret bullets: smooth interpolated snap0 -> snap1
         const prevBullets = new Map(snap0.bullets.map((b) => [b.id, b]));
         for (const b1 of snap1.bullets) {
+          if (b1.ownerId === myIdRef.current) continue;
           const b0 = prevBullets.get(b1.id);
           const near = b0 && Math.hypot(b1.x - b0.x, b1.y - b0.y) < 85;
           let bx = near ? lerp(b0.x, b1.x, alpha) : b1.x;
@@ -820,17 +845,31 @@ export default function App() {
             bx += b1.vx * extraSec;
             by += b1.vy * extraSec;
           }
-          const off = bulletOffsetsRef.current.get(b1.id);
-          if (off) {
-            bx += off.dx;
-            by += off.dy;
-          }
           drawBullet(ctx, b1, bx, by);
         }
 
-        // Unmatched 0ms predicted local bullets
+        // 2. Your own confirmed bullets: drawn from latestSnap (zero buffer gap on handoff)
+        if (latestSnap) {
+          const sinceLast = Math.min(0.06, (now - lastPacketAtRef.current) / 1000);
+          for (const b of latestSnap.bullets) {
+            if (b.ownerId !== myIdRef.current || hiddenServerBulletsRef.current.has(b.id)) continue;
+            const ex = b.x + b.vx * sinceLast;
+            const ey = b.y + b.vy * sinceLast;
+            const useExtrap = !pointHitsAnyWall(ex, ey, b.radius, wallsRef.current);
+            let bx = useExtrap ? ex : b.x;
+            let by = useExtrap ? ey : b.y;
+            const off = bulletOffsetsRef.current.get(b.id);
+            if (off) {
+              bx += off.dx;
+              by += off.dy;
+            }
+            drawBullet(ctx, b, bx, by);
+          }
+        }
+
+        // 3. Unmatched 0ms predicted local bullets
         for (const g of ghostBulletsRef.current) {
-          drawBullet(ctx, g, g.x, g.y);
+          if (!g.hitWall) drawBullet(ctx, g, g.x, g.y);
         }
 
         // Tanks
