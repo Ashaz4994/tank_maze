@@ -69,7 +69,10 @@ export interface TankState {
   weaponCharges: number;
   shield: boolean;
   speedTimer: number;
+  ack: number;
+  ackAge: number;
 }
+
 
 export interface TurretState {
   id: number;
@@ -133,7 +136,9 @@ export interface GameEvent {
   angle?: number;
   color?: string;
   targetId?: string;
+  ownerId?: string;
 }
+
 
 export interface GameSnapshot {
   type: "state";

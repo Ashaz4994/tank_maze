@@ -4,10 +4,15 @@ import { resolveTankCollision } from "./shared/maze";
 import {
   ARENA_HEIGHT,
   ARENA_WIDTH,
+  FIRE_COOLDOWN,
+  MAX_AMMO,
+  TANK_RADIUS,
   TANK_SPEED,
   TANK_TURN_SPEED,
+  type BulletState,
   type GameSnapshot,
   type InputState,
+  type LaserBeam,
   type WallRect,
 } from "./shared/types";
 import {
@@ -21,7 +26,6 @@ import {
 import { sfx } from "./sound";
 
 const HOST = import.meta.env.VITE_PARTYSERVER_HOST || "localhost:8787";
-const INTERP_DELAY_MS = 90; // ~2.7 ticks at 30Hz — absorbs Wi-Fi/4G jitter cleanly
 
 const POWERUP_GUIDE: [string, string][] = [
   ["GAT", "Rapid-fire burst"],
@@ -36,6 +40,17 @@ const POWERUP_GUIDE: [string, string][] = [
 interface TimedSnapshot {
   serverTime: number;
   snap: GameSnapshot;
+}
+
+interface PredSample {
+  time: number;
+  x: number;
+  y: number;
+  angle: number;
+}
+
+interface GhostBullet extends BulletState {
+  spawnedAt: number;
 }
 
 function randomRoomCode() {
@@ -58,6 +73,37 @@ function lerpAngle(a: number, b: number, t: number) {
 function checkCompactLandscape() {
   if (typeof window === "undefined") return false;
   return window.innerWidth > window.innerHeight && window.innerHeight < 580;
+}
+
+function pointHitsAnyWall(x: number, y: number, r: number, walls: WallRect[]) {
+  for (const w of walls) {
+    if (x + r > w.x && x - r < w.x + w.w && y + r > w.y && y - r < w.y + w.h) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sampleHistory(hist: PredSample[], targetTime: number): PredSample | null {
+  if (hist.length === 0) return null;
+  if (targetTime <= hist[0].time) return hist[0];
+  const last = hist[hist.length - 1];
+  if (targetTime >= last.time) return last;
+
+  for (let i = hist.length - 2; i >= 0; i--) {
+    if (hist[i].time <= targetTime && hist[i + 1].time >= targetTime) {
+      const a = hist[i];
+      const b = hist[i + 1];
+      const t = (targetTime - a.time) / Math.max(0.1, b.time - a.time);
+      return {
+        time: targetTime,
+        x: lerp(a.x, b.x, t),
+        y: lerp(a.y, b.y, t),
+        angle: lerpAngle(a.angle, b.angle, t),
+      };
+    }
+  }
+  return last;
 }
 
 export default function App() {
@@ -97,16 +143,32 @@ export default function App() {
   const myIdRef = useRef<string>("");
   const lastHudKeyRef = useRef<string>("");
   const clockOffsetRef = useRef<number | null>(null);
-  const rttRef = useRef<number>(80);
+  const rttRef = useRef<number>(90);
+  const jitterRef = useRef<number>(8);
+  const lastPacketAtRef = useRef<number>(0);
 
-  // Local tank client-side prediction state
+  // Exact input-ack reconciliation refs
+  const inputSeqRef = useRef<number>(0);
+  const sentSeqTimeRef = useRef > (new Map());
+  const predHistoryRef = useRef<PredSample[]>([]);
   const predRef = useRef({
     initialized: false,
     x: 0,
     y: 0,
     angle: 0,
-    lastMoveAt: 0,
-    lastTurnAt: 0,
+  });
+
+  // 0ms client-side shot & laser prediction refs
+  const ghostBulletsRef = useRef<GhostBullet[]>([]);
+  const ghostLasersRef = useRef<LaserBeam[]>([]);
+  const bulletOffsetsRef = useRef > (new Map());
+  const seenServerBulletsRef = useRef<Set<number>>(new Set());
+  const predWeaponRef = useRef({
+    ammo: MAX_AMMO,
+    weaponCharges: 0,
+    fireCd: 0,
+    lastShotAt: 0,
+    nextGhostId: -1,
   });
 
   // Touch control refs
@@ -191,7 +253,17 @@ export default function App() {
     bufferRef.current = [];
     lastHudKeyRef.current = "";
     clockOffsetRef.current = null;
+    lastPacketAtRef.current = 0;
+    jitterRef.current = 8;
+    inputSeqRef.current = 0;
+    sentSeqTimeRef.current.clear();
+    predHistoryRef.current = [];
     predRef.current.initialized = false;
+    ghostBulletsRef.current = [];
+    ghostLasersRef.current = [];
+    bulletOffsetsRef.current.clear();
+    seenServerBulletsRef.current.clear();
+    predWeaponRef.current = { ammo: MAX_AMMO, weaponCharges: 0, fireCd: 0, lastShotAt: 0, nextGhostId: -1 };
     fxRef.current.reset();
 
     const socket = new PartySocket({
@@ -226,18 +298,38 @@ export default function App() {
         wallsRef.current = (data.walls || []) as WallRect[];
         backdropRef.current = buildArenaBackdrop(wallsRef.current, ARENA_WIDTH, ARENA_HEIGHT);
         bufferRef.current = [];
+        predHistoryRef.current = [];
         predRef.current.initialized = false;
+        ghostBulletsRef.current = [];
+        ghostLasersRef.current = [];
+        bulletOffsetsRef.current.clear();
+        seenServerBulletsRef.current.clear();
         fxRef.current.reset();
       } else if (data.type === "state") {
         const snap = data as GameSnapshot;
+        const localNow = performance.now();
+
+        // Measure packet arrival jitter for adaptive interpolation delay
+        if (lastPacketAtRef.current > 0) {
+          const gap = localNow - lastPacketAtRef.current;
+          const dev = Math.abs(gap - 33.3);
+          jitterRef.current = jitterRef.current * 0.85 + Math.min(dev, 80) * 0.15;
+        }
+        lastPacketAtRef.current = localNow;
+
+        // Skip replaying our own already-predicted firing SFX & flashes
         if (snap.events && snap.events.length > 0) {
-          fxRef.current.processEvents(snap.events);
+          const filtered = snap.events.filter(
+            (ev) =>
+              !(
+                ev.ownerId === myIdRef.current &&
+                (ev.kind === "shot" || ev.kind === "shotgun" || ev.kind === "laser")
+              )
+          );
+          if (filtered.length > 0) fxRef.current.processEvents(filtered);
         }
 
-        const localNow = performance.now();
         const serverTime = typeof snap.t === "number" ? snap.t : localNow;
-
-        // Smoothly align local clock to server clock without jumping on jitter spikes
         const sampleOffset = localNow - serverTime;
         if (clockOffsetRef.current === null || Math.abs(sampleOffset - clockOffsetRef.current) > 1000) {
           clockOffsetRef.current = sampleOffset;
@@ -252,8 +344,98 @@ export default function App() {
           if (buf.length > 20) buf.shift();
         }
 
-        // Only trigger a React re-render when HUD values actually change (~1/sec instead of 30/sec)
+        // Seamless ghost-bullet -> server-bullet handoff (zero jump, zero duplicates)
+        const currentIds = new Set<number>();
+        for (const b of snap.bullets) {
+          currentIds.add(b.id);
+          if (!seenServerBulletsRef.current.has(b.id)) {
+            seenServerBulletsRef.current.add(b.id);
+            if (b.ownerId === myIdRef.current && ghostBulletsRef.current.length > 0) {
+              // Pair with closest matching ghost bullet
+              let bestIdx = -1;
+              let bestDist = 140;
+              for (let i = 0; i < ghostBulletsRef.current.length; i++) {
+                const g = ghostBulletsRef.current[i];
+                if (g.kind !== b.kind) continue;
+                const d = Math.hypot(g.x - b.x, g.y - b.y);
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestIdx = i;
+                }
+              }
+              if (bestIdx !== -1) {
+                const g = ghostBulletsRef.current.splice(bestIdx, 1)[0];
+                bulletOffsetsRef.current.set(b.id, { dx: g.x - b.x, dy: g.y - b.y });
+              }
+            }
+          }
+        }
+        // Prune expired server bullet IDs
+        for (const id of seenServerBulletsRef.current) {
+          if (!currentIds.has(id)) {
+            seenServerBulletsRef.current.delete(id);
+            bulletOffsetsRef.current.delete(id);
+          }
+        }
+
+        // Exact input-ack reconciliation for local tank
         const myTank = snap.tanks.find((t) => t.id === myIdRef.current);
+        const pred = predRef.current;
+        const pw = predWeaponRef.current;
+
+        if (myTank && myTank.alive) {
+          if (myTank.ammo > pw.ammo || localNow - pw.lastShotAt > rttRef.current + 140) {
+            pw.ammo = myTank.ammo;
+            pw.weaponCharges = myTank.weaponCharges;
+          }
+
+          if (pred.initialized) {
+            const rawDist = Math.hypot(myTank.x - pred.x, myTank.y - pred.y);
+            if (rawDist > 120) {
+              // Teleport/respawn snap
+              pred.x = myTank.x;
+              pred.y = myTank.y;
+              pred.angle = myTank.angle;
+              predHistoryRef.current = [];
+            } else {
+              const sentAt = myTank.ack > 0 ? sentSeqTimeRef.current.get(myTank.ack) : undefined;
+              const matchTime =
+                sentAt !== undefined
+                  ? sentAt + myTank.ackAge * 1000
+                  : localNow - rttRef.current;
+              const hist = sampleHistory(predHistoryRef.current, matchTime);
+
+              if (hist) {
+                const errX = myTank.x - hist.x;
+                const errY = myTank.y - hist.y;
+                const errAng = normalizeAngle(myTank.angle - hist.angle);
+
+                if (Math.hypot(errX, errY) > 2.5) {
+                  const dx = errX * 0.25;
+                  const dy = errY * 0.25;
+                  pred.x += dx;
+                  pred.y += dy;
+                  for (const h of predHistoryRef.current) {
+                    h.x += dx;
+                    h.y += dy;
+                  }
+                }
+                if (Math.abs(errAng) > 0.04) {
+                  const da = errAng * 0.25;
+                  pred.angle += da;
+                  for (const h of predHistoryRef.current) {
+                    h.angle += da;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          pred.initialized = false;
+          predHistoryRef.current = [];
+        }
+
+        // Update React HUD only when visible HUD values change
         const respawnSec = myTank && !myTank.alive ? Math.ceil(myTank.respawnTimer) : 0;
         const hudKey = `${snap.timeLeft}|${snap.winnerName ?? ""}|${respawnSec}|${snap.tanks
           .map((t) => `${t.id}:${t.name}:${t.kills}:${t.color}`)
@@ -271,7 +453,6 @@ export default function App() {
       }
     });
 
-    // Periodic ping + FPS readout (every 2 seconds)
     let frameCounter = 0;
     const statsTimer = window.setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) {
@@ -301,7 +482,13 @@ export default function App() {
       lastSent.right = merged.right;
       lastSent.fire = merged.fire;
       if (socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "input", input: merged }));
+        const seq = ++inputSeqRef.current;
+        sentSeqTimeRef.current.set(seq, performance.now());
+        if (sentSeqTimeRef.current.size > 40) {
+          const oldest = sentSeqTimeRef.current.keys().next().value;
+          if (oldest !== undefined) sentSeqTimeRef.current.delete(oldest);
+        }
+        socket.send(JSON.stringify({ type: "input", seq, input: merged }));
       }
     };
 
@@ -334,6 +521,35 @@ export default function App() {
     let rafId = 0;
     let lastFrame = performance.now();
 
+    const spawnGhostBullet = (
+      x: number,
+      y: number,
+      angle: number,
+      speed: number,
+      radius: number,
+      bouncesLeft: number,
+      life: number,
+      kind: BulletState["kind"],
+      now: number
+    ) => {
+      const muzzleDist = TANK_RADIUS + radius + 3;
+      ghostBulletsRef.current.push({
+        id: predWeaponRef.current.nextGhostId--,
+        ownerId: myIdRef.current,
+        x: x + Math.cos(angle) * muzzleDist,
+        y: y + Math.sin(angle) * muzzleDist,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        radius,
+        bouncesLeft,
+        bounced: false,
+        life,
+        damage: 0,
+        kind,
+        spawnedAt: now,
+      });
+    };
+
     const render = () => {
       frameCounter++;
       const now = performance.now();
@@ -349,8 +565,11 @@ export default function App() {
       const latestSnap = buf.length > 0 ? buf[buf.length - 1].snap : null;
       const latestMe = latestSnap?.tanks.find((t) => t.id === myIdRef.current) || null;
       const pred = predRef.current;
+      const pw = predWeaponRef.current;
 
-      // Aim-drive touch joystick uses instant predicted angle (eliminates latency wobble)
+      if (pw.fireCd > 0) pw.fireCd = Math.max(0, pw.fireCd - dt);
+
+      // Aim-drive touch joystick uses 0ms predicted angle
       let tUp = false;
       const tDown = touchReverseRef.current;
       let tLeft = false;
@@ -377,7 +596,7 @@ export default function App() {
       };
       syncInput(merged);
 
-      // 0ms Client-Side Prediction for the local player's tank
+      // 0ms Local Tank Movement & Shot Prediction
       if (latestMe && latestMe.alive && latestSnap && !latestSnap.winnerName) {
         if (!pred.initialized) {
           pred.x = latestMe.x;
@@ -386,14 +605,8 @@ export default function App() {
           pred.initialized = true;
         } else {
           const speedMult = latestMe.speedTimer > 0 ? 1.35 : 1;
-          if (merged.left) {
-            pred.angle -= TANK_TURN_SPEED * speedMult * dt;
-            pred.lastTurnAt = now;
-          }
-          if (merged.right) {
-            pred.angle += TANK_TURN_SPEED * speedMult * dt;
-            pred.lastTurnAt = now;
-          }
+          if (merged.left) pred.angle -= TANK_TURN_SPEED * speedMult * dt;
+          if (merged.right) pred.angle += TANK_TURN_SPEED * speedMult * dt;
 
           let move = 0;
           if (merged.up) move += 1;
@@ -402,39 +615,113 @@ export default function App() {
             pred.x += Math.cos(pred.angle) * TANK_SPEED * speedMult * move * dt;
             pred.y += Math.sin(pred.angle) * TANK_SPEED * speedMult * move * dt;
             resolveTankCollision(pred, wallsRef.current, latestSnap.turrets || []);
-            pred.lastMoveAt = now;
-          }
-
-          // Smooth reconciliation with authoritative server state
-          const posErr = Math.hypot(latestMe.x - pred.x, latestMe.y - pred.y);
-          const settleDelay = Math.min(260, rttRef.current + 55);
-          const expectedLead = TANK_SPEED * speedMult * (rttRef.current / 1000);
-
-          if (posErr > 120) {
-            pred.x = latestMe.x;
-            pred.y = latestMe.y;
-          } else if (posErr > Math.max(26, expectedLead * 1.2)) {
-            const k = 1 - Math.exp(-10 * dt);
-            pred.x = lerp(pred.x, latestMe.x, k);
-            pred.y = lerp(pred.y, latestMe.y, k);
-          } else if (now - pred.lastMoveAt > settleDelay) {
-            const k = 1 - Math.exp(-12 * dt);
-            pred.x = lerp(pred.x, latestMe.x, k);
-            pred.y = lerp(pred.y, latestMe.y, k);
-          }
-
-          const angErr = Math.abs(normalizeAngle(latestMe.angle - pred.angle));
-          if (angErr > 0.75 || now - pred.lastTurnAt > settleDelay) {
-            pred.angle = lerpAngle(pred.angle, latestMe.angle, 1 - Math.exp(-12 * dt));
           }
         }
-      } else {
-        pred.initialized = false;
+
+        // Record history sample for exact ack reconciliation
+        predHistoryRef.current.push({ time: now, x: pred.x, y: pred.y, angle: pred.angle });
+        while (predHistoryRef.current.length > 0 && now - predHistoryRef.current[0].time > 1000) {
+          predHistoryRef.current.shift();
+        }
+
+        // 0ms Shot Prediction (instant bullet/laser + muzzle flash + SFX)
+        if (merged.fire && pw.fireCd <= 0) {
+          if (latestMe.weapon && pw.weaponCharges > 0) {
+            const w = latestMe.weapon;
+            pw.weaponCharges--;
+            pw.fireCd = FIRE_COOLDOWN;
+            pw.lastShotAt = now;
+
+            if (w === "shotgun") {
+              for (let i = -2; i <= 2; i++) {
+                spawnGhostBullet(pred.x, pred.y, pred.angle + i * 0.13, 300, 3.5, 0, 0.75, "shotgun", now);
+              }
+              fx.processEvents([{ kind: "shotgun", x: pred.x, y: pred.y, angle: pred.angle, color: latestMe.color }]);
+            } else if (w === "frag") {
+              spawnGhostBullet(pred.x, pred.y, pred.angle, 195, 6.5, 0, 1.8, "frag", now);
+              fx.processEvents([{ kind: "shot", x: pred.x, y: pred.y, angle: pred.angle, color: latestMe.color }]);
+            } else if (w === "ricochet") {
+              spawnGhostBullet(pred.x, pred.y, pred.angle, 290, 4.5, 5, 4.0, "ricochet", now);
+              fx.processEvents([{ kind: "shot", x: pred.x, y: pred.y, angle: pred.angle, color: "#ff6b00" }]);
+            } else if (w === "laser") {
+              const dx = Math.cos(pred.angle);
+              const dy = Math.sin(pred.angle);
+              const sx = pred.x + dx * (TANK_RADIUS + 4);
+              const sy = pred.y + dy * (TANK_RADIUS + 4);
+              let ex = sx;
+              let ey = sy;
+              for (let s = 0; s < 300; s++) {
+                ex += dx * 4;
+                ey += dy * 4;
+                if (pointHitsAnyWall(ex, ey, 2, wallsRef.current)) break;
+              }
+              ghostLasersRef.current.push({
+                id: pw.nextGhostId--,
+                x1: sx,
+                y1: sy,
+                x2: ex,
+                y2: ey,
+                color: latestMe.color,
+                ttl: 0.25,
+              });
+              fx.processEvents([{ kind: "laser", x: pred.x, y: pred.y, angle: pred.angle, color: latestMe.color }]);
+            }
+          } else if (!latestMe.weapon && pw.ammo > 0) {
+            pw.ammo--;
+            pw.fireCd = FIRE_COOLDOWN;
+            pw.lastShotAt = now;
+            spawnGhostBullet(pred.x, pred.y, pred.angle, 280, 4.5, 0, 2.5, "normal", now);
+            fx.processEvents([{ kind: "shot", x: pred.x, y: pred.y, angle: pred.angle, color: latestMe.color }]);
+          }
+        }
+      }
+
+      // Advance ghost bullets locally until server bullet takes over
+      const maxGhostAge = Math.max(220, rttRef.current + 120);
+      for (let i = ghostBulletsRef.current.length - 1; i >= 0; i--) {
+        const g = ghostBulletsRef.current[i];
+        if (now - g.spawnedAt > maxGhostAge) {
+          ghostBulletsRef.current.splice(i, 1);
+          continue;
+        }
+        const nx = g.x + g.vx * dt;
+        const ny = g.y + g.vy * dt;
+        const hitX = pointHitsAnyWall(nx, g.y, g.radius, wallsRef.current);
+        const hitY = pointHitsAnyWall(g.x, ny, g.radius, wallsRef.current);
+        if (hitX || hitY) {
+          if (g.bouncesLeft > 0) {
+            g.bouncesLeft--;
+            if (hitX) g.vx = -g.vx;
+            if (hitY) g.vy = -g.vy;
+          } else {
+            ghostBulletsRef.current.splice(i, 1);
+            continue;
+          }
+        } else {
+          g.x = nx;
+          g.y = ny;
+        }
+      }
+
+      // Decay ghost lasers & smooth bullet handoff offsets
+      for (let i = ghostLasersRef.current.length - 1; i >= 0; i--) {
+        ghostLasersRef.current[i].ttl -= dt;
+        if (ghostLasersRef.current[i].ttl <= 0) ghostLasersRef.current.splice(i, 1);
+      }
+      const offsetDecay = Math.exp(-18 * dt);
+      for (const [id, off] of bulletOffsetsRef.current) {
+        off.dx *= offsetDecay;
+        off.dy *= offsetDecay;
+        if (Math.abs(off.dx) + Math.abs(off.dy) < 0.4) {
+          bulletOffsetsRef.current.delete(id);
+        }
       }
 
       if (canvas && ctx && buf.length > 0 && clockOffsetRef.current !== null) {
+        // Adaptive interpolation delay: ~50ms on stable Wi-Fi, widens only on jitter spikes
+        const adaptiveDelay = Math.min(105, Math.max(48, jitterRef.current * 2.2 + 38));
         const estServerNow = now - clockOffsetRef.current;
-        const renderServerTime = estServerNow - INTERP_DELAY_MS;
+        const renderServerTime = estServerNow - adaptiveDelay;
 
         let s0 = buf[0];
         let s1 = buf[buf.length - 1];
@@ -489,7 +776,13 @@ export default function App() {
           drawTurret(ctx, { ...tu, angle }, now);
         }
 
-        for (const l of snap1.lasers) {
+        // Draw both server lasers and 0ms predicted local lasers
+        const allLasers =
+          ghostLasersRef.current.length > 0
+            ? [...snap1.lasers, ...ghostLasersRef.current]
+            : snap1.lasers;
+
+        for (const l of allLasers) {
           ctx.save();
           ctx.strokeStyle = l.color;
           ctx.globalAlpha = 0.32;
@@ -516,7 +809,7 @@ export default function App() {
           ctx.restore();
         }
 
-        // Smooth bullets with brief extrapolation if a mobile packet arrives late
+        // Server bullets (with smooth ghost-handoff offset)
         const prevBullets = new Map(snap0.bullets.map((b) => [b.id, b]));
         for (const b1 of snap1.bullets) {
           const b0 = prevBullets.get(b1.id);
@@ -527,10 +820,20 @@ export default function App() {
             bx += b1.vx * extraSec;
             by += b1.vy * extraSec;
           }
+          const off = bulletOffsetsRef.current.get(b1.id);
+          if (off) {
+            bx += off.dx;
+            by += off.dy;
+          }
           drawBullet(ctx, b1, bx, by);
         }
 
-        // Tanks: local tank uses 0ms prediction, remote tanks use jitter-proof interpolation
+        // Unmatched 0ms predicted local bullets
+        for (const g of ghostBulletsRef.current) {
+          drawBullet(ctx, g, g.x, g.y);
+        }
+
+        // Tanks
         const prevTanks = new Map(snap0.tanks.map((t) => [t.id, t]));
         for (const t of snap1.tanks) {
           if (!t.alive) continue;
@@ -555,16 +858,11 @@ export default function App() {
           }
 
           fx.recordTrack(t.id, tx, ty, tangle);
-          drawTank(
-            ctx,
-            isMe && latestMe ? latestMe : t,
-            tx,
-            ty,
-            tangle,
-            isMe,
-            fx.hitFlash.has(t.id),
-            now
-          );
+          const drawState =
+            isMe && latestMe
+              ? { ...latestMe, ammo: Math.min(latestMe.ammo, pw.ammo) }
+              : t;
+          drawTank(ctx, drawState, tx, ty, tangle, isMe, fx.hitFlash.has(t.id), now);
         }
 
         fx.drawParticlesAndRings(ctx);
@@ -1109,7 +1407,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Bottom Scoreboard (desktop & portrait mobile) */}
+      {/* Bottom Scoreboard (desktop & portrait mobile only) */}
       {!landscapeTouch && (
         <div
           style={{
@@ -1128,7 +1426,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Touch Controls (portrait mobile) */}
+      {/* Bottom Touch Controls (portrait mobile only) */}
       {showTouch && !landscapeTouch && (
         <div
           style={{

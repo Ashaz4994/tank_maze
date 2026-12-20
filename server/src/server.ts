@@ -36,7 +36,10 @@ interface PlayerInternal {
   reloadTimer: number;
   gatlingLeft: number;
   gatlingTimer: number;
+  lastAckSeq: number;
+  ackAge: number;
 }
+
 
 interface TurretInternal {
   state: TurretState;
@@ -160,6 +163,8 @@ export class TankRoom extends Server<Env> {
       angle: Math.random() * Math.PI * 2,
       alive: true,
       hp: MAX_HP,
+      ack: 0,
+      ackAge: 0,
       respawnTimer: 0,
       invulnTimer: SPAWN_INVULN,
       kills: 0,
@@ -178,6 +183,8 @@ export class TankRoom extends Server<Env> {
       reloadTimer: 0,
       gatlingLeft: 0,
       gatlingTimer: 0,
+      lastAckSeq: 0,
+      ackAge: 0,
     });
 
     conn.send(JSON.stringify({ type: "welcome", id: conn.id, walls: this.maze.walls }));
@@ -215,6 +222,10 @@ export class TankRoom extends Server<Env> {
         conn.send(JSON.stringify({ type: "pong", t: data.t }));
       } else if (data.type === "input") {
         p.input = data.input;
+        if (typeof data.seq === "number") {
+          p.lastAckSeq = data.seq;
+          p.ackAge = 0;
+        }
       } else if (data.type === "name" && typeof data.name === "string") {
         p.tank.name = data.name.trim().slice(0, 14) || p.tank.name;
         this.broadcastState();
@@ -268,6 +279,9 @@ export class TankRoom extends Server<Env> {
         if (t.respawnTimer <= 0) this.respawnTank(p);
         continue;
       }
+
+      if (p.lastAckSeq > 0) p.ackAge += dt;
+
 
       if (t.invulnTimer > 0) t.invulnTimer = Math.max(0, t.invulnTimer - dt);
       if (t.speedTimer > 0) t.speedTimer = Math.max(0, t.speedTimer - dt);
@@ -455,16 +469,16 @@ export class TankRoom extends Server<Env> {
         for (let i = -2; i <= 2; i++) {
           this.spawnBullet(t.id, t.x, t.y, t.angle + i * 0.13, 300, 3.5, 0, 0.75, "shotgun", 22, TANK_RADIUS);
         }
-        this.emit({ kind: "shotgun", x: t.x, y: t.y, angle: t.angle, color: t.color });
+        this.emit({ kind: "shotgun", x: t.x, y: t.y, angle: t.angle, color: t.color, ownerId: t.id });
       } else if (weapon === "frag") {
         this.spawnBullet(t.id, t.x, t.y, t.angle, 195, 6.5, 0, 1.8, "frag", 55, TANK_RADIUS);
-        this.emit({ kind: "shot", x: t.x, y: t.y, angle: t.angle, color: t.color });
+        this.emit({ kind: "shot", x: t.x, y: t.y, angle: t.angle, color: t.color, ownerId: t.id });
       } else if (weapon === "ricochet") {
         this.spawnBullet(t.id, t.x, t.y, t.angle, 290, 4.5, 5, 4.0, "ricochet", 35, TANK_RADIUS);
-        this.emit({ kind: "shot", x: t.x, y: t.y, angle: t.angle, color: "#ff6b00" });
+        this.emit({ kind: "shot", x: t.x, y: t.y, angle: t.angle, color: "#ff6b00", ownerId: t.id });
       } else if (weapon === "laser") {
         this.fireLaserRay(t.id, t.x, t.y, t.angle, TANK_RADIUS + 4, t.color, 70);
-        this.emit({ kind: "laser", x: t.x, y: t.y, angle: t.angle, color: t.color });
+        this.emit({ kind: "shot", x: t.x, y: t.y, angle: t.angle, color: t.color, ownerId: t.id });
       }
       return;
     }
@@ -772,16 +786,21 @@ export class TankRoom extends Server<Env> {
       type: "state",
       t: Date.now(),
       timeLeft: Math.ceil(this.timeLeft),
-      tanks: [...this.players.values()].map(({ tank: t }) => ({
-        ...t,
-        x: r1(t.x),
-        y: r1(t.y),
-        angle: r3(t.angle),
-        respawnTimer: r1(t.respawnTimer),
-        invulnTimer: r1(t.invulnTimer),
-        reloadProgress: r3(t.reloadProgress),
-        speedTimer: r1(t.speedTimer),
-      })),
+      tanks: [...this.players.values()].map((p) => {
+        const t = p.tank;
+        return {
+          ...t,
+          x: r1(t.x),
+          y: r1(t.y),
+          angle: r3(t.angle),
+          respawnTimer: r1(t.respawnTimer),
+          invulnTimer: r1(t.invulnTimer),
+          reloadProgress: r3(t.reloadProgress),
+          speedTimer: r1(t.speedTimer),
+          ack: p.lastAckSeq,
+          ackAge: r3(p.ackAge),
+        };
+      }),
       turrets: this.turrets.map(({ state: tu }) => ({
         ...tu,
         angle: r3(tu.angle),
