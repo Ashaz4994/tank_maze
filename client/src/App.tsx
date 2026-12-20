@@ -149,7 +149,7 @@ export default function App() {
 
   // Exact input-ack reconciliation refs
   const inputSeqRef = useRef<number>(0);
-  const sentSeqTimeRef = useRef > (new Map());
+  const sentSeqTimeRef = useRef(new Map<number, number>());
   const predHistoryRef = useRef<PredSample[]>([]);
   const predRef = useRef({
     initialized: false,
@@ -161,7 +161,7 @@ export default function App() {
   // 0ms client-side shot & laser prediction refs
   const ghostBulletsRef = useRef<GhostBullet[]>([]);
   const ghostLasersRef = useRef<LaserBeam[]>([]);
-  const bulletOffsetsRef = useRef > (new Map());
+  const bulletOffsetsRef = useRef(new Map<number, { dx: number; dy: number }>());
   const seenServerBulletsRef = useRef<Set<number>>(new Set());
   const predWeaponRef = useRef({
     ammo: MAX_AMMO,
