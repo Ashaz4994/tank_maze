@@ -2,8 +2,11 @@ export const CELL_SIZE = 72;
 export const WALL_THICKNESS = 8;
 export const GRID_COLS = 11;
 export const GRID_ROWS = 8;
+export const ARENA_WIDTH = GRID_COLS * CELL_SIZE;
+export const ARENA_HEIGHT = GRID_ROWS * CELL_SIZE;
 
 export const TANK_RADIUS = 14;
+export const TURRET_RADIUS = 13;
 export const TANK_SPEED = 145;        // px/s
 export const TANK_TURN_SPEED = 3.4;   // rad/s
 
@@ -68,6 +71,17 @@ export interface TankState {
   speedTimer: number;
 }
 
+export interface TurretState {
+  id: number;
+  x: number;
+  y: number;
+  angle: number;
+  kind: "ammo" | "laser";
+  charge: number; // 0 when idle/cooling, 0..1 while telegraphing before fire
+  aimX: number;
+  aimY: number;
+}
+
 export interface BulletState {
   id: number;
   ownerId: string;
@@ -80,7 +94,7 @@ export interface BulletState {
   bounced: boolean;
   life: number;
   damage: number;
-  kind: "normal" | "gatling" | "shotgun" | "frag" | "shrapnel" | "ricochet";
+  kind: "normal" | "gatling" | "shotgun" | "frag" | "shrapnel" | "ricochet" | "turret";
 }
 
 export interface PowerUpItem {
@@ -100,12 +114,35 @@ export interface LaserBeam {
   ttl: number;
 }
 
+export interface GameEvent {
+  kind:
+  | "shot"
+  | "gatling"
+  | "shotgun"
+  | "laser"
+  | "frag"
+  | "ricochet"
+  | "wall_hit"
+  | "hit"
+  | "shield_break"
+  | "kill"
+  | "pickup"
+  | "turret_shot";
+  x: number;
+  y: number;
+  angle?: number;
+  color?: string;
+  targetId?: string;
+}
+
 export interface GameSnapshot {
   type: "state";
   timeLeft: number;
   tanks: TankState[];
+  turrets: TurretState[];
   bullets: BulletState[];
   powerUps: PowerUpItem[];
   lasers: LaserBeam[];
+  events: GameEvent[];
   winnerName: string | null;
 }
