@@ -54,6 +54,14 @@ interface GhostBullet extends BulletState {
   hitWall?: boolean;
 }
 
+interface LocalBulletVis {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  bouncesLeft: number;
+}
+
 function randomRoomCode() {
   return Math.random().toString(36).slice(2, 6).toUpperCase();
 }
@@ -162,7 +170,7 @@ export default function App() {
   // 0ms client-side shot & laser prediction refs
   const ghostBulletsRef = useRef<GhostBullet[]>([]);
   const ghostLasersRef = useRef<LaserBeam[]>([]);
-  const bulletOffsetsRef = useRef(new Map<number, { dx: number; dy: number }>());
+  const localBulletVisualsRef = useRef(new Map<number, LocalBulletVis>());
   const seenServerBulletsRef = useRef(new Set<number>());
   const hiddenServerBulletsRef = useRef(new Set<number>());
   const recentGhostLasersRef = useRef<{ x: number; y: number; at: number }[]>([]);
@@ -264,7 +272,7 @@ export default function App() {
     predRef.current.initialized = false;
     ghostBulletsRef.current = [];
     ghostLasersRef.current = [];
-    bulletOffsetsRef.current.clear();
+    localBulletVisualsRef.current.clear();
     seenServerBulletsRef.current.clear();
     hiddenServerBulletsRef.current.clear();
     recentGhostLasersRef.current = [];
@@ -313,7 +321,7 @@ export default function App() {
         predRef.current.initialized = false;
         ghostBulletsRef.current = [];
         ghostLasersRef.current = [];
-        bulletOffsetsRef.current.clear();
+        localBulletVisualsRef.current.clear();
         seenServerBulletsRef.current.clear();
         hiddenServerBulletsRef.current.clear();
         recentGhostLasersRef.current = [];
@@ -357,40 +365,65 @@ export default function App() {
           if (buf.length > 20) buf.shift();
         }
 
-        // Seamless ghost-bullet -> server-bullet handoff (zero jump, zero duplicates)
+        // Seamless ghost -> localVisual handoff (0px jump, strictly forward convergence)
         const currentIds = new Set<number>();
         for (const b of snap.bullets) {
           currentIds.add(b.id);
           if (!seenServerBulletsRef.current.has(b.id)) {
             seenServerBulletsRef.current.add(b.id);
-            if (b.ownerId === myIdRef.current && ghostBulletsRef.current.length > 0) {
-              let bestIdx = -1;
-              let bestDist = 240;
-              for (let i = 0; i < ghostBulletsRef.current.length; i++) {
-                const g = ghostBulletsRef.current[i];
-                if (g.kind !== b.kind) continue;
-                const d = Math.hypot(g.x - b.x, g.y - b.y);
-                if (d < bestDist) {
-                  bestDist = d;
-                  bestIdx = i;
+            if (b.ownerId === myIdRef.current) {
+              let matched = false;
+              if (ghostBulletsRef.current.length > 0) {
+                let bestIdx = -1;
+                let bestDist = 240;
+                for (let i = 0; i < ghostBulletsRef.current.length; i++) {
+                  const g = ghostBulletsRef.current[i];
+                  if (g.kind !== b.kind) continue;
+                  const d = Math.hypot(g.x - b.x, g.y - b.y);
+                  if (d < bestDist) {
+                    bestDist = d;
+                    bestIdx = i;
+                  }
+                }
+                if (bestIdx !== -1) {
+                  matched = true;
+                  const g = ghostBulletsRef.current.splice(bestIdx, 1)[0];
+                  if (g.hitWall) {
+                    hiddenServerBulletsRef.current.add(b.id);
+                  } else {
+                    localBulletVisualsRef.current.set(b.id, {
+                      x: g.x,
+                      y: g.y,
+                      vx: b.vx,
+                      vy: b.vy,
+                      bouncesLeft: b.bouncesLeft,
+                    });
+                  }
                 }
               }
-              if (bestIdx !== -1) {
-                const g = ghostBulletsRef.current.splice(bestIdx, 1)[0];
-                if (g.hitWall) {
-                  // Ghost already hit a wall point-blank; suppress delayed server copy
-                  hiddenServerBulletsRef.current.add(b.id);
-                } else {
-                  bulletOffsetsRef.current.set(b.id, { dx: g.x - b.x, dy: g.y - b.y });
-                }
+              if (!matched) {
+                localBulletVisualsRef.current.set(b.id, {
+                  x: b.x,
+                  y: b.y,
+                  vx: b.vx,
+                  vy: b.vy,
+                  bouncesLeft: b.bouncesLeft,
+                });
               }
+            }
+          } else if (b.ownerId === myIdRef.current) {
+            const vis = localBulletVisualsRef.current.get(b.id);
+            if (vis && b.bouncesLeft < vis.bouncesLeft) {
+              vis.vx = b.vx;
+              vis.vy = b.vy;
+              vis.bouncesLeft = b.bouncesLeft;
             }
           }
         }
         for (const id of seenServerBulletsRef.current) {
           if (!currentIds.has(id)) {
             seenServerBulletsRef.current.delete(id);
-            bulletOffsetsRef.current.delete(id);
+            localBulletVisualsRef.current.delete(id);
             hiddenServerBulletsRef.current.delete(id);
           }
         }
@@ -578,7 +611,8 @@ export default function App() {
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext("2d");
       const buf = bufferRef.current;
-      const latestSnap = buf.length > 0 ? buf[buf.length - 1].snap : null;
+      const latestTimed = buf.length > 0 ? buf[buf.length - 1] : null;
+      const latestSnap = latestTimed ? latestTimed.snap : null;
       const latestMe = latestSnap?.tanks.find((t) => t.id === myIdRef.current) || null;
       const pred = predRef.current;
       const pw = predWeaponRef.current;
@@ -720,22 +754,13 @@ export default function App() {
         }
       }
 
-      // Decay ghost lasers & smooth bullet handoff offsets
+      // Decay ghost lasers
       for (let i = ghostLasersRef.current.length - 1; i >= 0; i--) {
         ghostLasersRef.current[i].ttl -= dt;
         if (ghostLasersRef.current[i].ttl <= 0) ghostLasersRef.current.splice(i, 1);
       }
-      const offsetDecay = Math.exp(-18 * dt);
-      for (const [id, off] of bulletOffsetsRef.current) {
-        off.dx *= offsetDecay;
-        off.dy *= offsetDecay;
-        if (Math.abs(off.dx) + Math.abs(off.dy) < 0.4) {
-          bulletOffsetsRef.current.delete(id);
-        }
-      }
 
       if (canvas && ctx && buf.length > 0 && clockOffsetRef.current !== null) {
-        // Adaptive interpolation delay: ~50ms on stable Wi-Fi, widens only on jitter spikes
         const adaptiveDelay = Math.min(105, Math.max(48, jitterRef.current * 2.2 + 38));
         const estServerNow = now - clockOffsetRef.current;
         const renderServerTime = estServerNow - adaptiveDelay;
@@ -848,22 +873,76 @@ export default function App() {
           drawBullet(ctx, b1, bx, by);
         }
 
-        // 2. Your own confirmed bullets: drawn from latestSnap (zero buffer gap on handoff)
-        if (latestSnap) {
-          const sinceLast = Math.min(0.06, (now - lastPacketAtRef.current) / 1000);
+        // 2. Your own confirmed bullets: continuous local simulation + strictly forward convergence
+        if (latestTimed && latestSnap) {
+          const sinceSnap = Math.max(0, Math.min(0.06, (estServerNow - latestTimed.serverTime) / 1000));
+          const leadSec = sinceSnap + Math.min(0.07, rttRef.current / 2000);
+
           for (const b of latestSnap.bullets) {
             if (b.ownerId !== myIdRef.current || hiddenServerBulletsRef.current.has(b.id)) continue;
-            const ex = b.x + b.vx * sinceLast;
-            const ey = b.y + b.vy * sinceLast;
-            const useExtrap = !pointHitsAnyWall(ex, ey, b.radius, wallsRef.current);
-            let bx = useExtrap ? ex : b.x;
-            let by = useExtrap ? ey : b.y;
-            const off = bulletOffsetsRef.current.get(b.id);
-            if (off) {
-              bx += off.dx;
-              by += off.dy;
+
+            let vis = localBulletVisualsRef.current.get(b.id);
+            if (!vis) {
+              vis = { x: b.x, y: b.y, vx: b.vx, vy: b.vy, bouncesLeft: b.bouncesLeft };
+              localBulletVisualsRef.current.set(b.id, vis);
             }
-            drawBullet(ctx, b, bx, by);
+
+            // Step visual bullet forward smoothly
+            const nx = vis.x + vis.vx * dt;
+            const ny = vis.y + vis.vy * dt;
+            const hitX = pointHitsAnyWall(nx, vis.y, b.radius, wallsRef.current);
+            const hitY = pointHitsAnyWall(vis.x, ny, b.radius, wallsRef.current);
+            if (hitX || hitY) {
+              if (vis.bouncesLeft > 0) {
+                vis.bouncesLeft--;
+                if (hitX) vis.vx = -vis.vx;
+                if (hitY) vis.vy = -vis.vy;
+              }
+            } else {
+              vis.x = nx;
+              vis.y = ny;
+            }
+
+            // Target = server bullet projected to real-time server position (no wall piercing)
+            const projX = b.x + b.vx * leadSec;
+            const projY = b.y + b.vy * leadSec;
+            const clearProj = !pointHitsAnyWall(projX, projY, b.radius, wallsRef.current);
+            const targetX = clearProj ? projX : b.x;
+            const targetY = clearProj ? projY : b.y;
+
+            const speed = Math.hypot(vis.vx, vis.vy);
+            if (speed > 1) {
+              const ux = vis.vx / speed;
+              const uy = vis.vy / speed;
+              const errX = targetX - vis.x;
+              const errY = targetY - vis.y;
+              const dist = Math.hypot(errX, errY);
+
+              if (dist > 110) {
+                vis.x = targetX;
+                vis.y = targetY;
+                vis.vx = b.vx;
+                vis.vy = b.vy;
+              } else {
+                // Clamp backward pull to 25% of speed so bullet ALWAYS moves forward (>=75% speed)
+                const along = errX * ux + errY * uy;
+                const perp = -errX * uy + errY * ux;
+                const alongStep =
+                  along < 0
+                    ? Math.max(along, -speed * 0.25 * dt)
+                    : Math.min(along, speed * 0.35 * dt);
+                const perpStep = perp * (1 - Math.exp(-10 * dt));
+
+                const cx = vis.x + ux * alongStep - uy * perpStep;
+                const cy = vis.y + uy * alongStep + ux * perpStep;
+                if (!pointHitsAnyWall(cx, cy, b.radius, wallsRef.current)) {
+                  vis.x = cx;
+                  vis.y = cy;
+                }
+              }
+            }
+
+            drawBullet(ctx, b, vis.x, vis.y);
           }
         }
 
