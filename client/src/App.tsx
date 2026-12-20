@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import PartySocket from "partysocket";
+import { resolveTankCollision } from "./shared/maze";
 import {
   ARENA_HEIGHT,
   ARENA_WIDTH,
+  TANK_SPEED,
+  TANK_TURN_SPEED,
   type GameSnapshot,
   type InputState,
   type WallRect,
@@ -18,7 +21,7 @@ import {
 import { sfx } from "./sound";
 
 const HOST = import.meta.env.VITE_PARTYSERVER_HOST || "localhost:8787";
-const INTERP_DELAY_MS = 65;
+const INTERP_DELAY_MS = 90; // ~2.7 ticks at 30Hz — absorbs Wi-Fi/4G jitter cleanly
 
 const POWERUP_GUIDE: [string, string][] = [
   ["GAT", "Rapid-fire burst"],
@@ -31,7 +34,7 @@ const POWERUP_GUIDE: [string, string][] = [
 ];
 
 interface TimedSnapshot {
-  time: number;
+  serverTime: number;
   snap: GameSnapshot;
 }
 
@@ -75,20 +78,36 @@ export default function App() {
       (window.matchMedia("(pointer: coarse)").matches || "ontouchstart" in window)
   );
   const [canvasSize, setCanvasSize] = useState({ w: ARENA_WIDTH, h: ARENA_HEIGHT });
+  const [netStats, setNetStats] = useState({ ping: 0, fps: 60 });
 
   const [myId, setMyId] = useState<string>("");
   const [hud, setHud] = useState<{
     timeLeft: number;
     tanks: GameSnapshot["tanks"];
     winnerName: string | null;
-  }>({ timeLeft: 180, tanks: [], winnerName: null });
+    respawnSec: number;
+  }>({ timeLeft: 180, tanks: [], winnerName: null, respawnSec: 0 });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const backdropRef = useRef<HTMLCanvasElement | null>(null);
+  const wallsRef = useRef<WallRect[]>([]);
   const bufferRef = useRef<TimedSnapshot[]>([]);
   const fxRef = useRef<FxManager>(new FxManager());
   const myIdRef = useRef<string>("");
+  const lastHudKeyRef = useRef<string>("");
+  const clockOffsetRef = useRef<number | null>(null);
+  const rttRef = useRef<number>(80);
+
+  // Local tank client-side prediction state
+  const predRef = useRef({
+    initialized: false,
+    x: 0,
+    y: 0,
+    angle: 0,
+    lastMoveAt: 0,
+    lastTurnAt: 0,
+  });
 
   // Touch control refs
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
@@ -100,7 +119,6 @@ export default function App() {
 
   const landscapeTouch = showTouch && isLandscape;
 
-  // Track orientation & fullscreen state
   useEffect(() => {
     const onResize = () => setIsLandscape(checkCompactLandscape());
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -114,7 +132,6 @@ export default function App() {
     };
   }, []);
 
-  // Fit maze canvas cleanly inside remaining stage space without ever clipping
   useEffect(() => {
     if (!activeRoom || !stageRef.current) return;
     const el = stageRef.current;
@@ -145,7 +162,7 @@ export default function App() {
         await document.exitFullscreen?.();
       }
     } catch {
-      // Ignore on browsers that restrict fullscreen (e.g. iOS Safari)
+      // Ignore on browsers that restrict fullscreen
     }
   };
 
@@ -170,7 +187,11 @@ export default function App() {
     if (!activeRoom) return;
 
     backdropRef.current = null;
+    wallsRef.current = [];
     bufferRef.current = [];
+    lastHudKeyRef.current = "";
+    clockOffsetRef.current = null;
+    predRef.current.initialized = false;
     fxRef.current.reset();
 
     const socket = new PartySocket({
@@ -184,25 +205,28 @@ export default function App() {
       if (cleanName) {
         socket.send(JSON.stringify({ type: "name", name: cleanName }));
       }
+      socket.send(JSON.stringify({ type: "ping", t: performance.now() }));
     });
 
     socket.addEventListener("message", (event) => {
       const data = JSON.parse(event.data);
+
+      if (data.type === "pong" && typeof data.t === "number") {
+        const sampleRtt = Math.max(1, Math.round(performance.now() - data.t));
+        rttRef.current = Math.round(rttRef.current * 0.6 + sampleRtt * 0.4);
+        return;
+      }
+
       if (data.type === "welcome") {
         myIdRef.current = data.id;
         setMyId(data.id);
-        backdropRef.current = buildArenaBackdrop(
-          (data.walls || []) as WallRect[],
-          ARENA_WIDTH,
-          ARENA_HEIGHT
-        );
+        wallsRef.current = (data.walls || []) as WallRect[];
+        backdropRef.current = buildArenaBackdrop(wallsRef.current, ARENA_WIDTH, ARENA_HEIGHT);
       } else if (data.type === "maze") {
-        backdropRef.current = buildArenaBackdrop(
-          (data.walls || []) as WallRect[],
-          ARENA_WIDTH,
-          ARENA_HEIGHT
-        );
+        wallsRef.current = (data.walls || []) as WallRect[];
+        backdropRef.current = buildArenaBackdrop(wallsRef.current, ARENA_WIDTH, ARENA_HEIGHT);
         bufferRef.current = [];
+        predRef.current.initialized = false;
         fxRef.current.reset();
       } else if (data.type === "state") {
         const snap = data as GameSnapshot;
@@ -210,18 +234,53 @@ export default function App() {
           fxRef.current.processEvents(snap.events);
         }
 
-        const now = performance.now();
-        const buf = bufferRef.current;
-        buf.push({ time: now, snap });
-        if (buf.length > 15) buf.shift();
+        const localNow = performance.now();
+        const serverTime = typeof snap.t === "number" ? snap.t : localNow;
 
-        setHud({
-          timeLeft: snap.timeLeft,
-          tanks: snap.tanks,
-          winnerName: snap.winnerName,
-        });
+        // Smoothly align local clock to server clock without jumping on jitter spikes
+        const sampleOffset = localNow - serverTime;
+        if (clockOffsetRef.current === null || Math.abs(sampleOffset - clockOffsetRef.current) > 1000) {
+          clockOffsetRef.current = sampleOffset;
+        } else {
+          const blend = sampleOffset < clockOffsetRef.current ? 0.25 : 0.02;
+          clockOffsetRef.current += (sampleOffset - clockOffsetRef.current) * blend;
+        }
+
+        const buf = bufferRef.current;
+        if (buf.length === 0 || serverTime >= buf[buf.length - 1].serverTime) {
+          buf.push({ serverTime, snap });
+          if (buf.length > 20) buf.shift();
+        }
+
+        // Only trigger a React re-render when HUD values actually change (~1/sec instead of 30/sec)
+        const myTank = snap.tanks.find((t) => t.id === myIdRef.current);
+        const respawnSec = myTank && !myTank.alive ? Math.ceil(myTank.respawnTimer) : 0;
+        const hudKey = `${snap.timeLeft}|${snap.winnerName ?? ""}|${respawnSec}|${snap.tanks
+          .map((t) => `${t.id}:${t.name}:${t.kills}:${t.color}`)
+          .join(",")}`;
+
+        if (hudKey !== lastHudKeyRef.current) {
+          lastHudKeyRef.current = hudKey;
+          setHud({
+            timeLeft: snap.timeLeft,
+            tanks: snap.tanks,
+            winnerName: snap.winnerName,
+            respawnSec,
+          });
+        }
       }
     });
+
+    // Periodic ping + FPS readout (every 2 seconds)
+    let frameCounter = 0;
+    const statsTimer = window.setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping", t: performance.now() }));
+      }
+      const fps = Math.round(frameCounter / 2);
+      frameCounter = 0;
+      setNetStats({ ping: rttRef.current, fps });
+    }, 2000);
 
     const keyInput: InputState = { up: false, down: false, left: false, right: false, fire: false };
     const lastSent: InputState = { up: false, down: false, left: false, right: false, fire: false };
@@ -276,6 +335,7 @@ export default function App() {
     let lastFrame = performance.now();
 
     const render = () => {
+      frameCounter++;
       const now = performance.now();
       const dt = Math.min((now - lastFrame) / 1000, 0.05);
       lastFrame = now;
@@ -286,52 +346,113 @@ export default function App() {
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext("2d");
       const buf = bufferRef.current;
-
       const latestSnap = buf.length > 0 ? buf[buf.length - 1].snap : null;
+      const latestMe = latestSnap?.tanks.find((t) => t.id === myIdRef.current) || null;
+      const pred = predRef.current;
+
+      // Aim-drive touch joystick uses instant predicted angle (eliminates latency wobble)
       let tUp = false;
       const tDown = touchReverseRef.current;
       let tLeft = false;
       let tRight = false;
 
       const joy = joyVecRef.current;
-      if (joy.active && joy.mag > 0.18 && latestSnap) {
-        const myTank = latestSnap.tanks.find((t) => t.id === myIdRef.current && t.alive);
-        if (myTank) {
-          const desired = Math.atan2(joy.dy, joy.dx);
-          const diff = normalizeAngle(desired - myTank.angle);
-          if (diff > 0.14) tRight = true;
-          else if (diff < -0.14) tLeft = true;
-          if (joy.mag > 0.48 && Math.abs(diff) < Math.PI * 0.65) {
-            tUp = true;
-          }
+      if (joy.active && joy.mag > 0.18 && latestMe && latestMe.alive) {
+        const currentAngle = pred.initialized ? pred.angle : latestMe.angle;
+        const desired = Math.atan2(joy.dy, joy.dx);
+        const diff = normalizeAngle(desired - currentAngle);
+        if (diff > 0.12) tRight = true;
+        else if (diff < -0.12) tLeft = true;
+        if (joy.mag > 0.45 && Math.abs(diff) < Math.PI * 0.65) {
+          tUp = true;
         }
       }
 
-      syncInput({
+      const merged: InputState = {
         up: keyInput.up || tUp,
         down: keyInput.down || tDown,
         left: keyInput.left || tLeft,
         right: keyInput.right || tRight,
         fire: keyInput.fire || touchFireRef.current,
-      });
+      };
+      syncInput(merged);
 
-      if (canvas && ctx && buf.length > 0) {
-        const renderTime = now - INTERP_DELAY_MS;
+      // 0ms Client-Side Prediction for the local player's tank
+      if (latestMe && latestMe.alive && latestSnap && !latestSnap.winnerName) {
+        if (!pred.initialized) {
+          pred.x = latestMe.x;
+          pred.y = latestMe.y;
+          pred.angle = latestMe.angle;
+          pred.initialized = true;
+        } else {
+          const speedMult = latestMe.speedTimer > 0 ? 1.35 : 1;
+          if (merged.left) {
+            pred.angle -= TANK_TURN_SPEED * speedMult * dt;
+            pred.lastTurnAt = now;
+          }
+          if (merged.right) {
+            pred.angle += TANK_TURN_SPEED * speedMult * dt;
+            pred.lastTurnAt = now;
+          }
+
+          let move = 0;
+          if (merged.up) move += 1;
+          if (merged.down) move -= 0.7;
+          if (move !== 0) {
+            pred.x += Math.cos(pred.angle) * TANK_SPEED * speedMult * move * dt;
+            pred.y += Math.sin(pred.angle) * TANK_SPEED * speedMult * move * dt;
+            resolveTankCollision(pred, wallsRef.current, latestSnap.turrets || []);
+            pred.lastMoveAt = now;
+          }
+
+          // Smooth reconciliation with authoritative server state
+          const posErr = Math.hypot(latestMe.x - pred.x, latestMe.y - pred.y);
+          const settleDelay = Math.min(260, rttRef.current + 55);
+          const expectedLead = TANK_SPEED * speedMult * (rttRef.current / 1000);
+
+          if (posErr > 120) {
+            pred.x = latestMe.x;
+            pred.y = latestMe.y;
+          } else if (posErr > Math.max(26, expectedLead * 1.2)) {
+            const k = 1 - Math.exp(-10 * dt);
+            pred.x = lerp(pred.x, latestMe.x, k);
+            pred.y = lerp(pred.y, latestMe.y, k);
+          } else if (now - pred.lastMoveAt > settleDelay) {
+            const k = 1 - Math.exp(-12 * dt);
+            pred.x = lerp(pred.x, latestMe.x, k);
+            pred.y = lerp(pred.y, latestMe.y, k);
+          }
+
+          const angErr = Math.abs(normalizeAngle(latestMe.angle - pred.angle));
+          if (angErr > 0.75 || now - pred.lastTurnAt > settleDelay) {
+            pred.angle = lerpAngle(pred.angle, latestMe.angle, 1 - Math.exp(-12 * dt));
+          }
+        }
+      } else {
+        pred.initialized = false;
+      }
+
+      if (canvas && ctx && buf.length > 0 && clockOffsetRef.current !== null) {
+        const estServerNow = now - clockOffsetRef.current;
+        const renderServerTime = estServerNow - INTERP_DELAY_MS;
+
         let s0 = buf[0];
         let s1 = buf[buf.length - 1];
         let alpha = 1;
+        let extraSec = 0;
 
         if (buf.length >= 2) {
-          if (renderTime <= buf[0].time) {
+          if (renderServerTime <= buf[0].serverTime) {
             s0 = s1 = buf[0];
-          } else if (renderTime >= buf[buf.length - 1].time) {
+          } else if (renderServerTime >= buf[buf.length - 1].serverTime) {
             s0 = s1 = buf[buf.length - 1];
+            extraSec = Math.min(0.08, (renderServerTime - s1.serverTime) / 1000);
           } else {
             for (let i = 0; i < buf.length - 1; i++) {
-              if (buf[i].time <= renderTime && buf[i + 1].time >= renderTime) {
+              if (buf[i].serverTime <= renderServerTime && buf[i + 1].serverTime >= renderServerTime) {
                 s0 = buf[i];
                 s1 = buf[i + 1];
-                alpha = (renderTime - s0.time) / Math.max(1, s1.time - s0.time);
+                alpha = (renderServerTime - s0.serverTime) / Math.max(1, s1.serverTime - s0.serverTime);
                 break;
               }
             }
@@ -395,33 +516,52 @@ export default function App() {
           ctx.restore();
         }
 
+        // Smooth bullets with brief extrapolation if a mobile packet arrives late
         const prevBullets = new Map(snap0.bullets.map((b) => [b.id, b]));
         for (const b1 of snap1.bullets) {
           const b0 = prevBullets.get(b1.id);
           const near = b0 && Math.hypot(b1.x - b0.x, b1.y - b0.y) < 85;
-          const bx = near ? lerp(b0.x, b1.x, alpha) : b1.x;
-          const by = near ? lerp(b0.y, b1.y, alpha) : b1.y;
+          let bx = near ? lerp(b0.x, b1.x, alpha) : b1.x;
+          let by = near ? lerp(b0.y, b1.y, alpha) : b1.y;
+          if (extraSec > 0) {
+            bx += b1.vx * extraSec;
+            by += b1.vy * extraSec;
+          }
           drawBullet(ctx, b1, bx, by);
         }
 
+        // Tanks: local tank uses 0ms prediction, remote tanks use jitter-proof interpolation
         const prevTanks = new Map(snap0.tanks.map((t) => [t.id, t]));
         for (const t of snap1.tanks) {
           if (!t.alive) continue;
 
-          const t0 = prevTanks.get(t.id);
-          const canInterp = t0 && t0.alive && Math.hypot(t.x - t0.x, t.y - t0.y) < 120;
-          const tx = canInterp ? lerp(t0.x, t.x, alpha) : t.x;
-          const ty = canInterp ? lerp(t0.y, t.y, alpha) : t.y;
-          const tangle = canInterp ? lerpAngle(t0.angle, t.angle, alpha) : t.angle;
+          const isMe = t.id === myIdRef.current;
+          let tx = t.x;
+          let ty = t.y;
+          let tangle = t.angle;
+
+          if (isMe && pred.initialized) {
+            tx = pred.x;
+            ty = pred.y;
+            tangle = pred.angle;
+          } else {
+            const t0 = prevTanks.get(t.id);
+            const canInterp = t0 && t0.alive && Math.hypot(t.x - t0.x, t.y - t0.y) < 120;
+            if (canInterp) {
+              tx = lerp(t0.x, t.x, alpha);
+              ty = lerp(t0.y, t.y, alpha);
+              tangle = lerpAngle(t0.angle, t.angle, alpha);
+            }
+          }
 
           fx.recordTrack(t.id, tx, ty, tangle);
           drawTank(
             ctx,
-            t,
+            isMe && latestMe ? latestMe : t,
             tx,
             ty,
             tangle,
-            t.id === myIdRef.current,
+            isMe,
             fx.hitFlash.has(t.id),
             now
           );
@@ -438,6 +578,7 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      clearInterval(statsTimer);
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", onBlur);
@@ -445,7 +586,6 @@ export default function App() {
     };
   }, [activeRoom]);
 
-  // --- Virtual Joystick pointer handlers ---
   const updateJoystick = (clientX: number, clientY: number) => {
     const base = joyBaseRef.current;
     if (!base) return;
@@ -480,7 +620,6 @@ export default function App() {
     }
   };
 
-  // --- LOBBY VIEW ---
   if (!activeRoom) {
     return (
       <div
@@ -605,8 +744,6 @@ export default function App() {
     );
   }
 
-  // --- ARENA VIEW ---
-  const me = hud.tanks.find((t) => t.id === myId);
   const mins = Math.floor(hud.timeLeft / 60);
   const secs = String(hud.timeLeft % 60).padStart(2, "0");
 
@@ -774,7 +911,7 @@ export default function App() {
         touchAction: "none",
       }}
     >
-      {/* Top HUD Bar (merges scoreboard inline in phone landscape to save height) */}
+      {/* Top HUD Bar */}
       <div
         style={{
           flex: "0 0 auto",
@@ -793,6 +930,9 @@ export default function App() {
         <div style={{ display: "flex", alignItems: "center", gap: 10, whiteSpace: "nowrap" }}>
           <strong style={{ color: "#ffd43b" }}>ROOM {activeRoom}</strong>
           <span>⏱ {mins}:{secs}</span>
+          <span style={{ color: netStats.ping > 160 ? "#ff6b6b" : "#8ce99a", fontSize: 11 }}>
+            {netStats.ping}ms · {netStats.fps}fps
+          </span>
         </div>
 
         {landscapeTouch && (
@@ -855,7 +995,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* Main Arena Area: side-by-side in phone landscape, full-width otherwise */}
+      {/* Main Arena Area */}
       <div
         style={{
           flex: "1 1 0",
@@ -911,7 +1051,7 @@ export default function App() {
               }}
             />
 
-            {me && !me.alive && (
+            {hud.respawnSec > 0 && (
               <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", pointerEvents: "none" }}>
                 <div
                   style={{
@@ -924,7 +1064,7 @@ export default function App() {
                     fontWeight: "bold",
                   }}
                 >
-                  Respawning in {Math.ceil(me.respawnTimer)}...
+                  Respawning in {hud.respawnSec}...
                 </div>
               </div>
             )}
@@ -969,7 +1109,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Bottom Scoreboard (desktop & portrait mobile only) */}
+      {/* Bottom Scoreboard (desktop & portrait mobile) */}
       {!landscapeTouch && (
         <div
           style={{
@@ -988,7 +1128,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Touch Controls (portrait mobile only) */}
+      {/* Bottom Touch Controls (portrait mobile) */}
       {showTouch && !landscapeTouch && (
         <div
           style={{

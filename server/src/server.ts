@@ -1,5 +1,5 @@
 import { routePartykitRequest, Server, type Connection, type WSMessage } from "partyserver";
-import { generateMaze, type GeneratedMaze } from "../../client/src/shared/maze";
+import { generateMaze, resolveTankCollision, type GeneratedMaze } from "../../client/src/shared/maze";
 import {
   CELL_SIZE,
   FIRE_COOLDOWN,
@@ -144,7 +144,7 @@ export class TankRoom extends Server<Env> {
       last = now;
       this.step(dt);
       this.tickCount++;
-      if (this.tickCount % 3 === 0) this.broadcastState();
+      if (this.tickCount % 2 === 0) this.broadcastState();
     }, 1000 / 60);
   }
 
@@ -211,12 +211,15 @@ export class TankRoom extends Server<Env> {
 
     try {
       const data = JSON.parse(message);
-      if (data.type === "input") {
+      if (data.type === "ping") {
+        conn.send(JSON.stringify({ type: "pong", t: data.t }));
+      } else if (data.type === "input") {
         p.input = data.input;
       } else if (data.type === "name" && typeof data.name === "string") {
         p.tank.name = data.name.trim().slice(0, 14) || p.tank.name;
         this.broadcastState();
       }
+
     } catch {
       // ignore malformed messages
     }
@@ -716,36 +719,13 @@ export class TankRoom extends Server<Env> {
   }
 
   resolveTankWalls(t: TankState) {
-    for (let pass = 0; pass < 2; pass++) {
-      for (const w of this.maze.walls) {
-        const qx = Math.max(w.x, Math.min(t.x, w.x + w.w));
-        const qy = Math.max(w.y, Math.min(t.y, w.y + w.h));
-        const dx = t.x - qx;
-        const dy = t.y - qy;
-        const distSq = dx * dx + dy * dy;
-        if (distSq < TANK_RADIUS * TANK_RADIUS) {
-          const dist = Math.sqrt(distSq) || 0.001;
-          const overlap = TANK_RADIUS - dist;
-          t.x += (dx / dist) * overlap;
-          t.y += (dy / dist) * overlap;
-        }
-      }
-
-      // Slide cleanly around solid turret bases
-      const minDist = TANK_RADIUS + TURRET_RADIUS;
-      for (const tu of this.turrets) {
-        const dx = t.x - tu.state.x;
-        const dy = t.y - tu.state.y;
-        const distSq = dx * dx + dy * dy;
-        if (distSq < minDist * minDist) {
-          const dist = Math.sqrt(distSq) || 0.001;
-          const overlap = minDist - dist;
-          t.x += (dx / dist) * overlap;
-          t.y += (dy / dist) * overlap;
-        }
-      }
-    }
+    resolveTankCollision(
+      t,
+      this.maze.walls,
+      this.turrets.map((tu) => tu.state)
+    );
   }
+
 
   pointHitsWall(x: number, y: number, r: number): boolean {
     for (const w of this.maze.walls) {
@@ -783,13 +763,40 @@ export class TankRoom extends Server<Env> {
     this.broadcastState();
   }
 
+
   broadcastState() {
+    const r1 = (n: number) => Math.round(n * 10) / 10;
+    const r3 = (n: number) => Math.round(n * 1000) / 1000;
+
     const snapshot: GameSnapshot = {
       type: "state",
+      t: Date.now(),
       timeLeft: Math.ceil(this.timeLeft),
-      tanks: [...this.players.values()].map((p) => p.tank),
-      turrets: this.turrets.map((tu) => tu.state),
-      bullets: this.bullets,
+      tanks: [...this.players.values()].map(({ tank: t }) => ({
+        ...t,
+        x: r1(t.x),
+        y: r1(t.y),
+        angle: r3(t.angle),
+        respawnTimer: r1(t.respawnTimer),
+        invulnTimer: r1(t.invulnTimer),
+        reloadProgress: r3(t.reloadProgress),
+        speedTimer: r1(t.speedTimer),
+      })),
+      turrets: this.turrets.map(({ state: tu }) => ({
+        ...tu,
+        angle: r3(tu.angle),
+        charge: r3(tu.charge),
+        aimX: r1(tu.aimX),
+        aimY: r1(tu.aimY),
+      })),
+      bullets: this.bullets.map((b) => ({
+        ...b,
+        x: r1(b.x),
+        y: r1(b.y),
+        vx: r1(b.vx),
+        vy: r1(b.vy),
+        life: r1(b.life),
+      })),
       powerUps: this.powerUps,
       lasers: this.lasers,
       events: this.pendingEvents,
@@ -798,6 +805,7 @@ export class TankRoom extends Server<Env> {
     this.pendingEvents = [];
     this.broadcast(JSON.stringify(snapshot));
   }
+
 }
 
 export default {

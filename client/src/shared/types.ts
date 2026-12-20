@@ -137,6 +137,7 @@ export interface GameEvent {
 
 export interface GameSnapshot {
   type: "state";
+  t: number;
   timeLeft: number;
   tanks: TankState[];
   turrets: TurretState[];

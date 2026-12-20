@@ -1,4 +1,11 @@
-import { CELL_SIZE, WALL_THICKNESS, type WallRect } from "./types";
+import {
+    CELL_SIZE,
+    TANK_RADIUS,
+    TURRET_RADIUS,
+    WALL_THICKNESS,
+    type WallRect,
+} from "./types";
+
 
 export interface GeneratedMaze {
     walls: WallRect[];
@@ -102,3 +109,39 @@ export function generateMaze(cols: number, rows: number): GeneratedMaze {
         height: rows * CELL_SIZE,
     };
 }
+
+export function resolveTankCollision(
+    pos: { x: number; y: number },
+    walls: WallRect[],
+    turrets: { x: number; y: number }[]
+) {
+    for (let pass = 0; pass < 2; pass++) {
+        for (const w of walls) {
+            const qx = Math.max(w.x, Math.min(pos.x, w.x + w.w));
+            const qy = Math.max(w.y, Math.min(pos.y, w.y + w.h));
+            const dx = pos.x - qx;
+            const dy = pos.y - qy;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < TANK_RADIUS * TANK_RADIUS) {
+                const dist = Math.sqrt(distSq) || 0.001;
+                const overlap = TANK_RADIUS - dist;
+                pos.x += (dx / dist) * overlap;
+                pos.y += (dy / dist) * overlap;
+            }
+        }
+
+        const minDist = TANK_RADIUS + TURRET_RADIUS;
+        for (const tu of turrets) {
+            const dx = pos.x - tu.x;
+            const dy = pos.y - tu.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < minDist * minDist) {
+                const dist = Math.sqrt(distSq) || 0.001;
+                const overlap = minDist - dist;
+                pos.x += (dx / dist) * overlap;
+                pos.y += (dy / dist) * overlap;
+            }
+        }
+    }
+}
+

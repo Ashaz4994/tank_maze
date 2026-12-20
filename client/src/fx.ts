@@ -143,8 +143,8 @@ export class FxManager {
         const prev = this.lastTrackPos.get(id);
         if (!prev || Math.hypot(x - prev.x, y - prev.y) > 9) {
             this.lastTrackPos.set(id, { x, y });
-            this.tracks.push({ x, y, angle, life: 4.5 });
-            if (this.tracks.length > 180) this.tracks.shift();
+            this.tracks.push({ x, y, angle, life: 2.5 });
+            if (this.tracks.length > 70) this.tracks.shift();
         }
     }
 
@@ -226,6 +226,7 @@ export class FxManager {
         square = false
     ) {
         for (let i = 0; i < count; i++) {
+            if (this.particles.length >= 120) break;
             const a = Math.random() * Math.PI * 2;
             const spd = speed * (0.35 + Math.random() * 0.75);
             const l = life * (0.65 + Math.random() * 0.5);
@@ -283,7 +284,7 @@ export class FxManager {
 
     drawTracks(ctx: CanvasRenderingContext2D) {
         for (const tr of this.tracks) {
-            const alpha = Math.min(0.14, (tr.life / 4.5) * 0.14);
+            const alpha = Math.min(0.14, (tr.life / 2.5) * 0.14);
             ctx.save();
             ctx.translate(tr.x, tr.y);
             ctx.rotate(tr.angle);
