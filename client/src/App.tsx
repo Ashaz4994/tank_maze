@@ -52,6 +52,11 @@ function lerpAngle(a: number, b: number, t: number) {
   return a + normalizeAngle(b - a) * t;
 }
 
+function checkCompactLandscape() {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > window.innerHeight && window.innerHeight < 580;
+}
+
 export default function App() {
   const urlRoom = new URLSearchParams(window.location.search).get("room") || "";
 
@@ -62,6 +67,8 @@ export default function App() {
   const [activeRoom, setActiveRoom] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isLandscape, setIsLandscape] = useState(checkCompactLandscape);
   const [showTouch, setShowTouch] = useState(
     () =>
       typeof window !== "undefined" &&
@@ -83,7 +90,7 @@ export default function App() {
   const fxRef = useRef<FxManager>(new FxManager());
   const myIdRef = useRef<string>("");
 
-  // Touch control refs (avoid React re-renders while dragging)
+  // Touch control refs
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
   const joyKnobRef = useRef<HTMLDivElement | null>(null);
   const joyPointerId = useRef<number | null>(null);
@@ -91,20 +98,36 @@ export default function App() {
   const touchFireRef = useRef(false);
   const touchReverseRef = useRef(false);
 
-  // Fit maze canvas cleanly inside remaining viewport with zero scroll
+  const landscapeTouch = showTouch && isLandscape;
+
+  // Track orientation & fullscreen state
+  useEffect(() => {
+    const onResize = () => setIsLandscape(checkCompactLandscape());
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    document.addEventListener("fullscreenchange", onFs);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+      document.removeEventListener("fullscreenchange", onFs);
+    };
+  }, []);
+
+  // Fit maze canvas cleanly inside remaining stage space without ever clipping
   useEffect(() => {
     if (!activeRoom || !stageRef.current) return;
     const el = stageRef.current;
 
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      const pad = 8;
-      const availW = Math.max(120, rect.width - pad);
-      const availH = Math.max(100, rect.height - pad);
+      const pad = 6;
+      const availW = Math.max(1, rect.width - pad);
+      const availH = Math.max(1, rect.height - pad);
       const scale = Math.min(availW / ARENA_WIDTH, availH / ARENA_HEIGHT);
       setCanvasSize({
-        w: Math.floor(ARENA_WIDTH * scale),
-        h: Math.floor(ARENA_HEIGHT * scale),
+        w: Math.max(1, Math.floor(ARENA_WIDTH * scale)),
+        h: Math.max(1, Math.floor(ARENA_HEIGHT * scale)),
       });
     };
 
@@ -112,7 +135,19 @@ export default function App() {
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [activeRoom, showTouch]);
+  }, [activeRoom, showTouch, isLandscape, isFullscreen]);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+      } else {
+        await document.exitFullscreen?.();
+      }
+    } catch {
+      // Ignore on browsers that restrict fullscreen (e.g. iOS Safari)
+    }
+  };
 
   const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
@@ -252,10 +287,9 @@ export default function App() {
       const ctx = canvas?.getContext("2d");
       const buf = bufferRef.current;
 
-      // Merge keyboard + aim-drive touch joystick inputs
       const latestSnap = buf.length > 0 ? buf[buf.length - 1].snap : null;
       let tUp = false;
-      let tDown = touchReverseRef.current;
+      const tDown = touchReverseRef.current;
       let tLeft = false;
       let tRight = false;
 
@@ -267,7 +301,6 @@ export default function App() {
           const diff = normalizeAngle(desired - myTank.angle);
           if (diff > 0.14) tRight = true;
           else if (diff < -0.14) tLeft = true;
-          // Push past halfway to drive forward; inner ring aims in place
           if (joy.mag > 0.48 && Math.abs(diff) < Math.PI * 0.65) {
             tUp = true;
           }
@@ -309,14 +342,12 @@ export default function App() {
         const snap1 = s1.snap;
 
         ctx.save();
-        // Micro screen shake
         if (fx.shake > 0.2) {
           const sx = (Math.random() - 0.5) * fx.shake * 2;
           const sy = (Math.random() - 0.5) * fx.shake * 2;
           ctx.translate(sx, sy);
         }
 
-        // 1. Baked textured floor + shadowed beveled walls
         if (backdropRef.current) {
           ctx.drawImage(backdropRef.current, 0, 0);
         } else {
@@ -324,15 +355,12 @@ export default function App() {
           ctx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
         }
 
-        // 2. Tire tracks
         fx.drawTracks(ctx);
 
-        // 3. Power-up crates
         for (const p of snap1.powerUps) {
           drawPowerUpCrate(ctx, p, now);
         }
 
-        // 4. Arena turrets (with telegraph sightlines)
         const prevTurrets = new Map((snap0.turrets || []).map((tu) => [tu.id, tu]));
         for (const tu of snap1.turrets || []) {
           const tu0 = prevTurrets.get(tu.id);
@@ -340,7 +368,6 @@ export default function App() {
           drawTurret(ctx, { ...tu, angle }, now);
         }
 
-        // 5. Laser beams with glow
         for (const l of snap1.lasers) {
           ctx.save();
           ctx.strokeStyle = l.color;
@@ -368,7 +395,6 @@ export default function App() {
           ctx.restore();
         }
 
-        // 6. Interpolated bullets
         const prevBullets = new Map(snap0.bullets.map((b) => [b.id, b]));
         for (const b1 of snap1.bullets) {
           const b0 = prevBullets.get(b1.id);
@@ -378,7 +404,6 @@ export default function App() {
           drawBullet(ctx, b1, bx, by);
         }
 
-        // 7. Interpolated tanks
         const prevTanks = new Map(snap0.tanks.map((t) => [t.id, t]));
         for (const t of snap1.tanks) {
           if (!t.alive) continue;
@@ -402,7 +427,6 @@ export default function App() {
           );
         }
 
-        // 8. Explosion particles & shockwave rings
         fx.drawParticlesAndRings(ctx);
         ctx.restore();
       }
@@ -581,7 +605,7 @@ export default function App() {
     );
   }
 
-  // --- ARENA VIEW (STRICT 100dvh, ZERO SCROLL) ---
+  // --- ARENA VIEW ---
   const me = hud.tanks.find((t) => t.id === myId);
   const mins = Math.floor(hud.timeLeft / 60);
   const secs = String(hud.timeLeft % 60).padStart(2, "0");
@@ -591,10 +615,152 @@ export default function App() {
     color: "#f1f3f5",
     border: "1px solid #495057",
     borderRadius: 5,
-    padding: "4px 9px",
-    fontSize: 12,
+    padding: landscapeTouch ? "3px 7px" : "4px 9px",
+    fontSize: landscapeTouch ? 11 : 12,
     cursor: "pointer",
+    whiteSpace: "nowrap",
   };
+
+  const joySize = landscapeTouch ? 92 : 104;
+  const knobSize = landscapeTouch ? 38 : 44;
+  const fireSize = landscapeTouch ? 72 : 82;
+  const revSize = landscapeTouch ? 48 : 56;
+
+  const joystickEl = (
+    <div
+      ref={joyBaseRef}
+      onPointerDown={(e) => {
+        sfx.unlock();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        joyPointerId.current = e.pointerId;
+        updateJoystick(e.clientX, e.clientY);
+      }}
+      onPointerMove={(e) => {
+        if (joyPointerId.current === e.pointerId) {
+          updateJoystick(e.clientX, e.clientY);
+        }
+      }}
+      onPointerUp={(e) => {
+        if (joyPointerId.current === e.pointerId) resetJoystick();
+      }}
+      onPointerCancel={(e) => {
+        if (joyPointerId.current === e.pointerId) resetJoystick();
+      }}
+      style={{
+        width: joySize,
+        height: joySize,
+        borderRadius: "50%",
+        background: "rgba(255,255,255,0.06)",
+        border: "2px solid rgba(255,255,255,0.22)",
+        display: "grid",
+        placeItems: "center",
+        position: "relative",
+        touchAction: "none",
+      }}
+    >
+      <div
+        ref={joyKnobRef}
+        style={{
+          width: knobSize,
+          height: knobSize,
+          borderRadius: "50%",
+          background: "rgba(255,255,255,0.38)",
+          border: "2px solid #ffffff",
+          pointerEvents: "none",
+        }}
+      />
+    </div>
+  );
+
+  const actionButtonsEl = (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: landscapeTouch ? "column" : "row",
+        alignItems: "center",
+        gap: landscapeTouch ? 10 : 14,
+      }}
+    >
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          sfx.unlock();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          touchFireRef.current = true;
+        }}
+        onPointerUp={() => {
+          touchFireRef.current = false;
+        }}
+        onPointerCancel={() => {
+          touchFireRef.current = false;
+        }}
+        style={{
+          width: fireSize,
+          height: fireSize,
+          borderRadius: "50%",
+          background: "radial-gradient(circle at 35% 35%, #ff6b6b, #c92a2a)",
+          color: "#ffffff",
+          border: "3px solid #ffc9c9",
+          fontWeight: "bold",
+          fontSize: landscapeTouch ? 13 : 15,
+          boxShadow: "0 4px 16px rgba(224,49,49,0.45)",
+          touchAction: "none",
+          order: landscapeTouch ? 1 : 2,
+        }}
+      >
+        FIRE
+      </button>
+
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          sfx.unlock();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          touchReverseRef.current = true;
+        }}
+        onPointerUp={() => {
+          touchReverseRef.current = false;
+        }}
+        onPointerCancel={() => {
+          touchReverseRef.current = false;
+        }}
+        style={{
+          width: revSize,
+          height: revSize,
+          borderRadius: "50%",
+          background: "#2b313c",
+          color: "#ced4da",
+          border: "2px solid #6c757d",
+          fontWeight: "bold",
+          fontSize: 11,
+          touchAction: "none",
+          order: landscapeTouch ? 2 : 1,
+        }}
+      >
+        REV
+      </button>
+    </div>
+  );
+
+  const scoreChips = hud.tanks.map((t) => (
+    <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
+      <span
+        style={{
+          width: 11,
+          height: 11,
+          borderRadius: 3,
+          background: t.color,
+          display: "inline-block",
+          border: "1px solid #111",
+        }}
+      />
+      <strong>
+        {t.name}
+        {t.id === myId ? " (You)" : ""}:
+      </strong>{" "}
+      {t.kills}
+    </div>
+  ));
 
   return (
     <div
@@ -608,169 +774,222 @@ export default function App() {
         touchAction: "none",
       }}
     >
-      {/* Top HUD Bar */}
+      {/* Top HUD Bar (merges scoreboard inline in phone landscape to save height) */}
       <div
         style={{
           flex: "0 0 auto",
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: landscapeTouch ? "nowrap" : "wrap",
+          overflowX: landscapeTouch ? "auto" : "visible",
           alignItems: "center",
-          justifyContent: "center",
-          gap: "6px 12px",
-          padding: "6px 10px",
+          justifyContent: landscapeTouch ? "space-between" : "center",
+          gap: landscapeTouch ? 8 : "6px 12px",
+          padding: landscapeTouch ? "4px 10px" : "6px 10px",
           background: "#20242c",
           borderBottom: "1px solid #303640",
-          fontSize: 13,
+          fontSize: landscapeTouch ? 11 : 13,
         }}
       >
-        <strong style={{ color: "#ffd43b" }}>ROOM {activeRoom}</strong>
-        <span>⏱ {mins}:{secs}</span>
-        <button
-          style={btnStyle}
-          onClick={(e) => {
-            navigator.clipboard.writeText(window.location.href);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
-            e.currentTarget.blur();
-          }}
-        >
-          {copied ? "Copied!" : "Invite"}
-        </button>
-        <button
-          style={btnStyle}
-          onClick={(e) => {
-            const next = !muted;
-            sfx.muted = next;
-            setMuted(next);
-            e.currentTarget.blur();
-          }}
-        >
-          {muted ? "🔇 Muted" : "🔊 SFX"}
-        </button>
-        <button
-          style={btnStyle}
-          onClick={(e) => {
-            setShowTouch((v) => !v);
-            e.currentTarget.blur();
-          }}
-        >
-          {showTouch ? "📱 Pad On" : "📱 Pad"}
-        </button>
-        <button
-          style={btnStyle}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            setActiveRoom(null);
-          }}
-        >
-          Leave
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, whiteSpace: "nowrap" }}>
+          <strong style={{ color: "#ffd43b" }}>ROOM {activeRoom}</strong>
+          <span>⏱ {mins}:{secs}</span>
+        </div>
+
+        {landscapeTouch && (
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            {scoreChips}
+          </div>
+        )}
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            style={btnStyle}
+            onClick={(e) => {
+              navigator.clipboard.writeText(window.location.href);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+              e.currentTarget.blur();
+            }}
+          >
+            {copied ? "Copied!" : "Invite"}
+          </button>
+          <button
+            style={btnStyle}
+            onClick={(e) => {
+              const next = !muted;
+              sfx.muted = next;
+              setMuted(next);
+              e.currentTarget.blur();
+            }}
+          >
+            {muted ? "🔇" : "🔊"}
+          </button>
+          <button
+            style={btnStyle}
+            title="Toggle Fullscreen"
+            onClick={(e) => {
+              toggleFullscreen();
+              e.currentTarget.blur();
+            }}
+          >
+            {isFullscreen ? "⤢" : "⛶"}
+          </button>
+          <button
+            style={btnStyle}
+            onClick={(e) => {
+              setShowTouch((v) => !v);
+              e.currentTarget.blur();
+            }}
+          >
+            {showTouch ? "Pad On" : "Pad"}
+          </button>
+          <button
+            style={btnStyle}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setActiveRoom(null);
+            }}
+          >
+            Leave
+          </button>
+        </div>
       </div>
 
-      {/* Responsive Maze Stage */}
+      {/* Main Arena Area: side-by-side in phone landscape, full-width otherwise */}
       <div
-        ref={stageRef}
         style={{
           flex: "1 1 0",
           minHeight: 0,
           width: "100%",
           display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          position: "relative",
+          flexDirection: "row",
           overflow: "hidden",
         }}
       >
-        <div style={{ position: "relative", width: canvasSize.w, height: canvasSize.h }}>
-          <canvas
-            ref={canvasRef}
-            width={ARENA_WIDTH}
-            height={ARENA_HEIGHT}
+        {landscapeTouch && (
+          <div
             style={{
-              width: "100%",
-              height: "100%",
-              display: "block",
-              border: "3px solid #495057",
-              borderRadius: 6,
-              boxShadow: "0 12px 30px rgba(0,0,0,0.45)",
+              flex: "0 0 auto",
+              width: 112,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              paddingLeft: "max(6px, env(safe-area-inset-left))",
+              background: "#15181e",
+              borderRight: "1px solid #2b313c",
             }}
-          />
+          >
+            {joystickEl}
+          </div>
+        )}
 
-          {me && !me.alive && (
-            <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", pointerEvents: "none" }}>
-              <div
-                style={{
-                  background: "rgba(18, 22, 28, 0.82)",
-                  color: "#fff",
-                  padding: "10px 18px",
-                  borderRadius: 8,
-                  border: "1px solid #495057",
-                  fontSize: 16,
-                  fontWeight: "bold",
-                }}
-              >
-                Respawning in {Math.ceil(me.respawnTimer)}...
-              </div>
-            </div>
-          )}
-
-          {hud.winnerName && (
-            <div
+        <div
+          ref={stageRef}
+          style={{
+            flex: "1 1 0",
+            minWidth: 0,
+            minHeight: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            position: "relative",
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ position: "relative", width: canvasSize.w, height: canvasSize.h }}>
+            <canvas
+              ref={canvasRef}
+              width={ARENA_WIDTH}
+              height={ARENA_HEIGHT}
               style={{
-                position: "absolute",
-                inset: 0,
-                display: "grid",
-                placeItems: "center",
-                background: "rgba(18, 22, 28, 0.78)",
+                width: "100%",
+                height: "100%",
+                display: "block",
+                border: "3px solid #495057",
                 borderRadius: 6,
-              }}
-            >
-              <div style={{ textAlign: "center", color: "#fff" }}>
-                <div style={{ fontSize: 13, color: "#ffd43b", letterSpacing: 2 }}>MATCH OVER</div>
-                <h2 style={{ margin: "6px 0 0" }}>Winner: {hud.winnerName}</h2>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Scoreboard Bar */}
-      <div
-        style={{
-          flex: "0 0 auto",
-          display: "flex",
-          gap: "6px 16px",
-          padding: "6px 12px",
-          flexWrap: "wrap",
-          justifyContent: "center",
-          background: "#20242c",
-          borderTop: "1px solid #303640",
-          fontSize: 12,
-        }}
-      >
-        {hud.tanks.map((t) => (
-          <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span
-              style={{
-                width: 12,
-                height: 12,
-                borderRadius: 3,
-                background: t.color,
-                display: "inline-block",
-                border: "1px solid #111",
+                boxShadow: "0 12px 30px rgba(0,0,0,0.45)",
               }}
             />
-            <strong>
-              {t.name}
-              {t.id === myId ? " (You)" : ""}:
-            </strong>{" "}
-            {t.kills}
+
+            {me && !me.alive && (
+              <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", pointerEvents: "none" }}>
+                <div
+                  style={{
+                    background: "rgba(18, 22, 28, 0.82)",
+                    color: "#fff",
+                    padding: "8px 14px",
+                    borderRadius: 8,
+                    border: "1px solid #495057",
+                    fontSize: landscapeTouch ? 13 : 16,
+                    fontWeight: "bold",
+                  }}
+                >
+                  Respawning in {Math.ceil(me.respawnTimer)}...
+                </div>
+              </div>
+            )}
+
+            {hud.winnerName && (
+              <div
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  display: "grid",
+                  placeItems: "center",
+                  background: "rgba(18, 22, 28, 0.78)",
+                  borderRadius: 6,
+                }}
+              >
+                <div style={{ textAlign: "center", color: "#fff" }}>
+                  <div style={{ fontSize: 12, color: "#ffd43b", letterSpacing: 2 }}>MATCH OVER</div>
+                  <h2 style={{ margin: "6px 0 0", fontSize: landscapeTouch ? 16 : 22 }}>
+                    Winner: {hud.winnerName}
+                  </h2>
+                </div>
+              </div>
+            )}
           </div>
-        ))}
+        </div>
+
+        {landscapeTouch && (
+          <div
+            style={{
+              flex: "0 0 auto",
+              width: 102,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              paddingRight: "max(6px, env(safe-area-inset-right))",
+              background: "#15181e",
+              borderLeft: "1px solid #2b313c",
+            }}
+          >
+            {actionButtonsEl}
+          </div>
+        )}
       </div>
 
-      {/* Multi-Touch Mobile Controls */}
-      {showTouch && (
+      {/* Bottom Scoreboard (desktop & portrait mobile only) */}
+      {!landscapeTouch && (
+        <div
+          style={{
+            flex: "0 0 auto",
+            display: "flex",
+            gap: "6px 16px",
+            padding: "6px 12px",
+            flexWrap: "wrap",
+            justifyContent: "center",
+            background: "#20242c",
+            borderTop: "1px solid #303640",
+            fontSize: 12,
+          }}
+        >
+          {scoreChips}
+        </div>
+      )}
+
+      {/* Bottom Touch Controls (portrait mobile only) */}
+      {showTouch && !landscapeTouch && (
         <div
           style={{
             flex: "0 0 auto",
@@ -783,110 +1002,8 @@ export default function App() {
             touchAction: "none",
           }}
         >
-          {/* Left Aim-Drive Joystick */}
-          <div
-            ref={joyBaseRef}
-            onPointerDown={(e) => {
-              sfx.unlock();
-              e.currentTarget.setPointerCapture(e.pointerId);
-              joyPointerId.current = e.pointerId;
-              updateJoystick(e.clientX, e.clientY);
-            }}
-            onPointerMove={(e) => {
-              if (joyPointerId.current === e.pointerId) {
-                updateJoystick(e.clientX, e.clientY);
-              }
-            }}
-            onPointerUp={(e) => {
-              if (joyPointerId.current === e.pointerId) resetJoystick();
-            }}
-            onPointerCancel={(e) => {
-              if (joyPointerId.current === e.pointerId) resetJoystick();
-            }}
-            style={{
-              width: 108,
-              height: 108,
-              borderRadius: "50%",
-              background: "rgba(255,255,255,0.06)",
-              border: "2px solid rgba(255,255,255,0.22)",
-              display: "grid",
-              placeItems: "center",
-              position: "relative",
-              touchAction: "none",
-            }}
-          >
-            <div
-              ref={joyKnobRef}
-              style={{
-                width: 44,
-                height: 44,
-                borderRadius: "50%",
-                background: "rgba(255,255,255,0.38)",
-                border: "2px solid #ffffff",
-                pointerEvents: "none",
-              }}
-            />
-          </div>
-
-          {/* Right Reverse + Fire Buttons */}
-          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                sfx.unlock();
-                e.currentTarget.setPointerCapture(e.pointerId);
-                touchReverseRef.current = true;
-              }}
-              onPointerUp={() => {
-                touchReverseRef.current = false;
-              }}
-              onPointerCancel={() => {
-                touchReverseRef.current = false;
-              }}
-              style={{
-                width: 58,
-                height: 58,
-                borderRadius: "50%",
-                background: "#2b313c",
-                color: "#ced4da",
-                border: "2px solid #6c757d",
-                fontWeight: "bold",
-                fontSize: 12,
-                touchAction: "none",
-              }}
-            >
-              REV
-            </button>
-
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                sfx.unlock();
-                e.currentTarget.setPointerCapture(e.pointerId);
-                touchFireRef.current = true;
-              }}
-              onPointerUp={() => {
-                touchFireRef.current = false;
-              }}
-              onPointerCancel={() => {
-                touchFireRef.current = false;
-              }}
-              style={{
-                width: 84,
-                height: 84,
-                borderRadius: "50%",
-                background: "radial-gradient(circle at 35% 35%, #ff6b6b, #c92a2a)",
-                color: "#ffffff",
-                border: "3px solid #ffc9c9",
-                fontWeight: "bold",
-                fontSize: 15,
-                boxShadow: "0 4px 16px rgba(224,49,49,0.45)",
-                touchAction: "none",
-              }}
-            >
-              FIRE
-            </button>
-          </div>
+          {joystickEl}
+          {actionButtonsEl}
         </div>
       )}
     </div>
